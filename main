@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""
+kmi30_ws_analyzer.py
+
+Real-time KMI30 analyzer using WebSocket streaming from psxterminal.com.
+Refreshes console tables every minute with color rules:
+ - Normal stocks: green if change > 0, red if change < 0
+ - Invested stocks (from CLI -i flag): orange if good, yellow if bad
+ - Top 5 overall: gold1
+
+Usage:
+    python kmi30_ws_analyzer.py -i HUBC,FFC,TRG
+
+Requires:
+    pip install websocket-client rich requests
+"""
+import json
+import time
+import threading
+import logging
+import os
+import argparse
+from datetime import datetime
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
+import requests
+import websocket  # websocket-client
+from rich.console import Console
+from rich.table import Table
+from rich import box
+
+# ---------- Configuration ----------
+WS_URL = "wss://psxterminal.com/"
+REST_BASE = "https://psxterminal.com"
+MARKET_TYPE = "REG"
+RECONNECT_BASE_DELAY = 1.0
+RECONNECT_MAX_DELAY = 30.0
+REFRESH_INTERVAL = 20
+REST_FALLBACK_ON_STARTUP = True
+REST_FALLBACK_DELAY = 5
+REQUEST_TIMEOUT = 5
+MAX_WS_RECONNECT_ATTEMPTS = 9999
+# -----------------------------------
+
+KMI30_STOCKS = [
+    'HUBC', 'OGDC', 'PPL', 'MARI', 'PSO', 'ENGRO', 'FFC', 'LUCK',
+    'UBL', 'HBL', 'BAFL', 'MCB', 'ABL', 'BAHL', 'AKBL',
+    'TRG', 'SYS', 'AIRLINK', 'AVN', 'KEL', 'EFERT', 'FCCL',
+    'DAWH', 'CNERGY', 'HUMNL', 'SEARL', 'BYCO', 'MLCF', 'PTC', 'PAEL'
+]
+
+GROUPS = {
+    'banking': {'name': 'Banking Sector', 'stocks': ['UBL', 'HBL', 'BAFL', 'MCB', 'ABL', 'BAHL', 'AKBL']},
+    'oil_gas': {'name': 'Oil & Gas', 'stocks': ['OGDC', 'PPL', 'MARI', 'PSO']},
+    'fertilizer': {'name': 'Fertilizer', 'stocks': ['ENGRO', 'FFC', 'EFERT', 'FCCL']},
+    'cement': {'name': 'Cement', 'stocks': ['LUCK', 'MLCF', 'FCCL']},
+    'technology': {'name': 'Technology', 'stocks': ['TRG', 'SYS', 'AIRLINK', 'AVN']}
+}
+
+# ---------- Logging ----------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("KMI30Analyzer")
+console = Console()
+
+# ---------- Data ----------
+@dataclass
+class StockData:
+    symbol: str
+    price: float
+    change: float
+    change_percent: float
+    volume: int
+    trades: int
+    high: float
+    low: float
+    timestamp: int
+    market: str
+    market_state: Optional[str] = None
+
+class KMI30WSAnalyzer:
+    def __init__(self, invested_stocks: Optional[List[str]] = None):
+        self.ws_url = WS_URL
+        self.rest_base = REST_BASE
+        self.stock_data: Dict[str, StockData] = {}
+        self.lock = threading.RLock()
+        self.running = False
+        self.ws_app: Optional[websocket.WebSocketApp] = None
+        self.invested_stocks: List[str] = invested_stocks or []
+
+        self._table_thread: Optional[threading.Thread] = None
+        self._ws_thread: Optional[threading.Thread] = None
+        self._stop_event = threading.Event()
+
+        # Status line variables
+        self.connected = False
+        self.last_rate_limit: Optional[str] = None
+
+    # ---------------- WebSocket ----------------
+    def on_open(self, ws):
+        logger.info("WebSocket connection opened.")
+        self.connected = True
+        sub_msg = {
+            "type": "subscribe",
+            "subscriptionType": "marketData",
+            "params": {"marketType": MARKET_TYPE},
+            "requestId": "req-ws-1"
+        }
+        try:
+            ws.send(json.dumps(sub_msg))
+        except Exception as e:
+            logger.error(f"Subscribe failed: {e}")
+        if REST_FALLBACK_ON_STARTUP:
+            threading.Timer(REST_FALLBACK_DELAY, self._rest_fallback_for_missing).start()
+
+    def on_message(self, ws, message):
+        try:
+            payload = json.loads(message)
+        except Exception:
+            return
+
+        if payload.get("type") == "ping":
+            try:
+                ws.send(json.dumps({"type": "pong", "timestamp": payload.get("timestamp")}))
+            except Exception:
+                pass
+            return
+
+        if payload.get("type") == "tickUpdate":
+            tick = payload.get("tick", {})
+            symbol = payload.get("symbol") or tick.get("s")
+            if not symbol:
+                return
+            cp = tick.get("pch") or tick.get("changePercent") or 0.0
+            if abs(cp) < 1 and cp != 0:
+                cp *= 100
+            stock = StockData(
+                symbol=symbol,
+                price=float(tick.get("c", 0.0)),
+                change=float(tick.get("ch", 0.0)),
+                change_percent=float(cp),
+                volume=int(tick.get("v", 0)),
+                trades=int(tick.get("tr", 0)),
+                high=float(tick.get("h", 0.0)),
+                low=float(tick.get("l", 0.0)),
+                timestamp=int(tick.get("t", int(time.time() * 1000))),
+                market=payload.get("market", MARKET_TYPE),
+                market_state=tick.get("st")
+            )
+            with self.lock:
+                self.stock_data[symbol] = stock
+            return
+
+        if payload.get("type") == "error":
+            msg = payload.get("message", "")
+            logger.warning(f"WS error: {msg}")
+            if "limit" in msg.lower() or "rate" in msg.lower():
+                self.last_rate_limit = datetime.now().strftime("%H:%M:%S")
+
+    def on_error(self, ws, error):
+        logger.error(f"WebSocket error: {error}")
+        self.connected = False
+
+    def on_close(self, ws, code, msg):
+        logger.info(f"WebSocket closed: {code} {msg}")
+        self.connected = False
+
+    # ---------------- REST ----------------
+    def fetch_market_data_rest(self, symbol: str) -> Optional[StockData]:
+        try:
+            url = f"{self.rest_base}/api/ticks/{MARKET_TYPE}/{symbol}"
+            resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+            if resp.status_code == 200 and resp.json().get("data"):
+                d = resp.json()["data"]
+                cp = d.get("changePercent", 0.0)
+                if abs(cp) < 1 and cp != 0:
+                    cp *= 100
+                return StockData(
+                    symbol=d["symbol"],
+                    price=float(d.get("price", 0.0)),
+                    change=float(d.get("change", 0.0)),
+                    change_percent=float(cp),
+                    volume=int(d.get("volume", 0)),
+                    trades=int(d.get("trades", 0)),
+                    high=float(d.get("high", 0.0)),
+                    low=float(d.get("low", 0.0)),
+                    timestamp=int(d.get("timestamp", int(time.time() * 1000))),
+                    market=MARKET_TYPE,
+                    market_state=d.get("st")
+                )
+        except Exception as e:
+            logger.debug(f"REST fetch failed for {symbol}: {e}")
+        return None
+
+    def _rest_fallback_for_missing(self):
+        missing = [s for s in KMI30_STOCKS if s not in self.stock_data]
+        for s in missing:
+            st = self.fetch_market_data_rest(s)
+            if st:
+                with self.lock:
+                    self.stock_data[s] = st
+
+    # ---------------- Tables ----------------
+    def _market_summary(self):
+        with self.lock:
+            if not self.stock_data:
+                return {}
+            changes = [d.change_percent for d in self.stock_data.values()]
+            vols = [d.volume for d in self.stock_data.values()]
+            return {
+                "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "avg_change": sum(changes) / len(changes),
+                "gainers": len([c for c in changes if c > 0]),
+                "losers": len([c for c in changes if c < 0]),
+                "unchanged": len([c for c in changes if c == 0]),
+                "total_volume": sum(vols),
+                "top_gainers": sorted(self.stock_data.items(), key=lambda x: x[1].change_percent, reverse=True)[:5],
+                "top_losers": sorted(self.stock_data.items(), key=lambda x: x[1].change_percent)[:5],
+            }
+
+    def _color_for_stock(self, sym, cp, top5):
+        if sym in top5:
+            return "gold1"
+        if sym in self.invested_stocks:
+            return "orange1" if cp > 0 else "yellow"
+        return "green" if cp > 0 else "red"
+
+    def render_tables(self):
+        os.system('cls' if os.name == 'nt' else 'clear')
+
+        # Status line
+        status = "📡 [green]Connected[/green]" if self.connected else "📡 [red]Disconnected[/red]"
+        last_rl = self.last_rate_limit or "None"
+        console.print(f"{status} | Last rate-limit: {last_rl}\n")
+
+        summary = self._market_summary()
+        if not summary:
+            console.print("[bold red]No data yet...[/bold red]")
+            return
+
+        top5 = [s for s, _ in summary["top_gainers"]]
+
+        # Market summary
+        t = Table(title="📊 Market Summary", box=box.MINIMAL_DOUBLE_HEAD)
+        t.add_column("Timestamp")
+        t.add_column("Avg %")
+        t.add_column("Gainers")
+        t.add_column("Losers")
+        t.add_column("Unchg")
+        t.add_column("Volume")
+        t.add_row(
+            summary["timestamp"],
+            f"{summary['avg_change']:+.2f}%",
+            str(summary["gainers"]),
+            str(summary["losers"]),
+            str(summary["unchanged"]),
+            f"{summary['total_volume']:,}"
+        )
+        console.print(t)
+
+        # Top 5
+        tg = Table(title="🚀 Top 5 Gainers", box=box.MINIMAL)
+        for sym, d in summary["top_gainers"]:
+            tg.add_row(f"[gold1]{sym}[/gold1]", f"{d.price:.2f}", f"{d.change_percent:+.2f}%")
+        console.print(tg)
+
+        tl = Table(title="📉 Top 5 Losers", box=box.MINIMAL)
+        for sym, d in summary["top_losers"]:
+            tl.add_row(f"[red]{sym}[/red]", f"{d.price:.2f}", f"{d.change_percent:+.2f}%")
+        console.print(tl)
+
+        # Only render invested if provided
+        if self.invested_stocks:
+            ti = Table(title="💰 Invested", box=box.MINIMAL_DOUBLE_HEAD)
+            for sym in self.invested_stocks:
+                d = self.stock_data.get(sym)
+                if d:
+                    col = "orange1" if d.change_percent > 0 else "yellow"
+                    ti.add_row(f"[{col}]{sym}[/{col}]", f"{d.price:.2f}", f"{d.change_percent:+.2f}%")
+            console.print(ti)
+
+        # Sector tables
+        for g in GROUPS.values():
+            ss = [s for s in g["stocks"] if s in self.stock_data]
+            if not ss:
+                continue
+            ss = sorted(ss, key=lambda s: self.stock_data[s].change_percent, reverse=True)
+            tab = Table(title=f"🏢 {g['name']}", box=box.SIMPLE_HEAVY)
+            tab.add_column("Symbol")
+            tab.add_column("Price", justify="right")
+            tab.add_column("Change %", justify="right")
+            tab.add_column("Volume", justify="right")
+            for sym in ss:
+                d = self.stock_data[sym]
+                c = self._color_for_stock(sym, d.change_percent, top5)
+                tab.add_row(f"[{c}]{sym}[/{c}]", f"[{c}]{d.price:.2f}[/{c}]", f"[{c}]{d.change_percent:+.2f}%[/{c}]", f"[{c}]{d.volume:,}[/{c}]")
+            console.print(tab)
+
+    # ---------------- Runner ----------------
+    def _ws_run_forever(self):
+        delay = RECONNECT_BASE_DELAY
+        while not self._stop_event.is_set():
+            try:
+                self.ws_app = websocket.WebSocketApp(
+                    self.ws_url, on_open=self.on_open, on_message=self.on_message,
+                    on_error=self.on_error, on_close=self.on_close
+                )
+                self.ws_app.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as e:
+                logger.error(f"WS crashed: {e}")
+            if self._stop_event.is_set():
+                break
+            logger.info(f"Reconnecting in {delay:.1f}s...")
+            time.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX_DELAY)
+
+    def start(self):
+        self._stop_event.clear()
+        self._ws_thread = threading.Thread(target=self._ws_run_forever, daemon=True)
+        self._ws_thread.start()
+        self._table_thread = threading.Thread(target=self._table_loop, daemon=True)
+        self._table_thread.start()
+
+    def _table_loop(self):
+        while not self._stop_event.is_set():
+            self.render_tables()
+            for _ in range(REFRESH_INTERVAL):
+                if self._stop_event.is_set():
+                    break
+                time.sleep(1)
+
+    def stop(self):
+        self._stop_event.set()
+        if self.ws_app:
+            try:
+                self.ws_app.close()
+            except Exception:
+                pass
+        if self._ws_thread:
+            self._ws_thread.join(timeout=2)
+        if self._table_thread:
+            self._table_thread.join(timeout=2)
+
+# ---------- Main ----------
+def main():
+    parser = argparse.ArgumentParser(description="KMI30 WebSocket Analyzer")
+    parser.add_argument(
+        "-i", "--invested",
+        help="Comma-separated list of invested stock symbols (max 30)",
+        type=str
+    )
+    args = parser.parse_args()
+
+    invested_stocks = []
+    if args.invested:
+        symbols = [s.strip().upper() for s in args.invested.split(",")]
+        invested_stocks = [s for s in symbols if s in KMI30_STOCKS][:30]
+
+    analyzer = KMI30WSAnalyzer(invested_stocks)
+    console.print("[bold green]KMI30 WebSocket Analyzer Starting...[/bold green]")
+    if invested_stocks:
+        console.print(f"[yellow]Tracking invested stocks:[/yellow] {', '.join(invested_stocks)}")
+    analyzer.start()
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        analyzer.stop()
+
+if __name__ == "__main__":
+    main()
